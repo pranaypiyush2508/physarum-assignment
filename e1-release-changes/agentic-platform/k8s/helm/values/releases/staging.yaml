@@ -1,0 +1,5 @@
+# Each cluster hosts its own gateway services in the release namespace.
+configDefaults:
+  LITELLM_API_ENDPOINT: "http://litellm:80"
+  RETRIEVAL_GATEWAY_ENDPOINT: "http://retrieval-gateway:80/api/retrieval-gateway"
+  MEMORY_GATEWAY_ENDPOINT: "http://memory-gateway:80/api/memory-gateway"

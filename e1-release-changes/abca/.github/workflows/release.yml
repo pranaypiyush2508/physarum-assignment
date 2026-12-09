@@ -1,0 +1,141 @@
+name: Release compute update
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: abca-compute-release
+  cancel-in-progress: false
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+  emulator:
+    uses: ./.github/workflows/emulator.yml
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785
+      - run: mise run install
+      - run: mise run security
+  staging:
+    needs: [build, emulator, security]
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STACK: ${{ vars.STACK_NAME }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      EXPECTED_ACCOUNT: ${{ vars.AWS_ACCOUNT_ID }}
+    steps:
+      - run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785
+      - run: mise run install
+      - run: mise run //web:bundle
+      - id: plan
+        run: scripts/plan-compute-update.sh
+        env:
+          COMPUTE_TYPES: ${{ vars.COMPUTE_TYPES }}
+          RESTORE_JOBS: ${{ vars.RESTORE_JOBS }}
+          DEPLOYMENT_PROFILE: ${{ vars.DEPLOYMENT_PROFILE }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-change-set
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+      - name: Execute approved update
+        run: |
+          test "$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackId' --output text)" = "$APPROVED_STACK_ID"
+          scripts/execute-reviewed-update.sh
+        env:
+          APPROVED_CHANGE_SET_ARN: ${{ steps.plan.outputs.arn }}
+          APPROVED_STACK_ID: ${{ steps.plan.outputs.stack }}
+      - run: scripts/release-compute-smoke.sh
+        env:
+          SMOKE_AUTH_TOKEN: ${{ secrets.SMOKE_AUTH_TOKEN }}
+          SMOKE_USER_ID: ${{ vars.SMOKE_USER_ID }}
+          SMOKE_BACKEND: ${{ vars.SMOKE_BACKEND }}
+  plan:
+    needs: staging
+    environment: production-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      arn: ${{ steps.plan.outputs.arn }}
+      stack: ${{ steps.plan.outputs.stack }}
+    env:
+      STACK: ${{ vars.STACK_NAME }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      EXPECTED_ACCOUNT: ${{ vars.AWS_ACCOUNT_ID }}
+    steps:
+      - run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785
+      - run: mise run install
+      - run: mise run //web:bundle
+      - id: plan
+        run: scripts/plan-compute-update.sh
+        env:
+          COMPUTE_TYPES: ${{ vars.COMPUTE_TYPES }}
+          RESTORE_JOBS: ${{ vars.RESTORE_JOBS }}
+          DEPLOYMENT_PROFILE: ${{ vars.DEPLOYMENT_PROFILE }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: production-plan-change-set
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+  production:
+    needs: plan
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      STACK: ${{ vars.STACK_NAME }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      EXPECTED_ACCOUNT: ${{ vars.AWS_ACCOUNT_ID }}
+    steps:
+      - run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {persist-credentials: false}
+      - name: Verify independent production approval
+        run: .github/verify-release-review.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.plan.outputs.arn }}
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Execute approved update
+        run: |
+          test "$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackId' --output text)" = "$APPROVED_STACK_ID"
+          scripts/execute-reviewed-update.sh
+        env:
+          APPROVED_CHANGE_SET_ARN: ${{ needs.plan.outputs.arn }}
+          APPROVED_STACK_ID: ${{ needs.plan.outputs.stack }}
+      - run: scripts/release-compute-smoke.sh
+        env:
+          SMOKE_AUTH_TOKEN: ${{ secrets.SMOKE_AUTH_TOKEN }}
+          SMOKE_USER_ID: ${{ vars.SMOKE_USER_ID }}
+          SMOKE_BACKEND: ${{ vars.SMOKE_BACKEND }}

@@ -1,0 +1,75 @@
+name: Build and Push Services
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      AWS_ROLE_ARN:
+        required: true
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.services.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: services
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          if os.environ["GITHUB_REF"] != "refs/heads/main":
+              raise SystemExit("ECR publication requires the protected main branch")
+          services = []
+          for kind in ("agent", "service", "mcp_server", "workflow", "chat"):
+              for dockerfile in sorted(Path("src/agentic_platform", kind).glob("*/Dockerfile")):
+                  services.append({"kind": kind, "service": dockerfile.parent.name.replace("_", "-")})
+          names = {item["service"] for item in services}
+          if not services or len(names) != len(services):
+              raise SystemExit("Empty or ambiguous service inventory")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("matrix=" + json.dumps({"include": services}), file=out)
+  publish:
+    needs: discover
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      SERVICE: ${{ matrix.service }}
+      KIND: ${{ matrix.kind }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Publish and verify image digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          export IMAGE_TAG="$GITHUB_SHA" BUILD_METADATA_FILE="$RUNNER_TEMP/metadata.json"
+          ./deploy/build-container.sh "$SERVICE" "$KIND"
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$BUILD_METADATA_FILE")
+          remote=$(aws ecr describe-images --repository-name "agentic-platform-$SERVICE" \
+            --image-ids "imageTag=$IMAGE_TAG" --query 'imageDetails[0].imageDigest' --output text)
+          test "$remote" = "$digest"
+          repository=$(aws ecr describe-repositories --repository-names "agentic-platform-$SERVICE" --query 'repositories[0].repositoryUri' --output text)
+          jq -n --arg repository "$repository" --arg service "$SERVICE" --arg sha "$GITHUB_SHA" --arg digest "$digest" \
+            '{service:$service,commit:$sha,digest:$digest,repository:$repository}' > image.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-${{ matrix.service }}
+          path: image.json

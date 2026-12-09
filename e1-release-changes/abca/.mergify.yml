@@ -1,0 +1,40 @@
+queue_rules:
+  - name: default
+    update_method: merge
+    queue_conditions:
+      - "#approved-reviews-by>=1"
+      - or:
+          - approved-reviews-by=@coding-agents-admin
+          - approved-reviews-by=@coding-agents-maintainers
+      - -label~=(do-not-merge)
+      - status-success=build (agentcore)
+      - status-success=Secrets, deps, and workflow scan
+      - status-success=Emulator integration tests
+    merge_method: squash
+    commit_message_template: |-
+      {{ title }} (#{{ number }})
+
+      {{ body }}
+pull_request_rules:
+  - name: Dismiss stale approvals when new commits are pushed
+    conditions:
+      - base=main
+    actions:
+      dismiss_reviews:
+        approved: true
+  - name: Automatic merge on approval and successful build
+    actions:
+      delete_head_branch: {}
+      queue:
+        name: default
+    conditions:
+      - "#approved-reviews-by>=1"
+      - or:
+          - approved-reviews-by=@coding-agents-admin
+          - approved-reviews-by=@coding-agents-maintainers
+      - -label~=(do-not-merge)
+      - status-success=build (agentcore)
+      - status-success=Secrets, deps, and workflow scan
+      - status-success=Emulator integration tests
+merge_queue:
+  max_parallel_checks: 1

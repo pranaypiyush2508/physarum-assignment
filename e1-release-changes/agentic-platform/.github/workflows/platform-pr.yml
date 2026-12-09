@@ -1,0 +1,103 @@
+name: Platform PR validation
+on:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      baseline:
+        value: ${{ jobs.migration-compatibility.outputs.baseline }}
+      previous-sha:
+        value: ${{ jobs.migration-compatibility.outputs.previous-sha }}
+permissions:
+  contents: read
+jobs:
+  migration-compatibility:
+    outputs:
+      baseline: ${{ steps.rehearsal.outputs.baseline }}
+      previous-sha: ${{ steps.rehearsal.outputs.previous-sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        ports: ['5432:5432']
+        env:
+          POSTGRES_DB: rehearsal
+          POSTGRES_PASSWORD: local-rehearsal
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      ENVIRONMENT: local
+      PG_CONNECTION_URL: localhost:5432
+      PG_USER: postgres
+      PG_READ_ONLY_USER: postgres
+      PG_PASSWORD: local-rehearsal
+      PG_READ_ONLY_PASSWORD: local-rehearsal
+      PG_DATABASE: rehearsal
+      PGOPTIONS: '-c lock_timeout=5s -c statement_timeout=60s'
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: 'true'
+      DEPLOYED_SHA: ${{ vars.PLATFORM_DEPLOYED_SHA }}
+      DEPLOYED_REVISION: ${{ vars.PLATFORM_ALEMBIC_REVISION }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Require deployed baseline
+        shell: bash
+        run: |
+          [[ "$DEPLOYED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$DEPLOYED_REVISION" =~ ^[0-9a-f]+$ ]]
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.DEPLOYED_SHA }}
+          path: previous
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - id: rehearsal
+        name: Migrate from deployed revision and exercise both versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in previous candidate; do (cd "$tree" && uv sync --locked); done
+          candidate/deploy/rehearse-migration.sh previous candidate
+          {
+            echo "baseline=$DEPLOYED_REVISION"
+            echo "previous-sha=$DEPLOYED_SHA"
+          } >> "$GITHUB_OUTPUT"
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked
+      - run: uv run --frozen python .github/tests/test_release.py
+      - run: make lint
+      - if: ${{ !cancelled() }}
+        run: make test-unit
+      - name: Scan for secrets
+        if: ${{ !cancelled() }}
+        run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.24.3 dir --redact /repo
+      - name: Render candidate chart with synthetic account and region
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chart=k8s/helm/charts/agentic-service
+          args=(-f k8s/helm/values/applications/agentic-chat-values.yaml --namespace staging
+            --set-string aws.account=111122223333 --set-string aws.region=us-east-1)
+          digest="sha256:$(printf '%064d' 0)"
+          helm lint "$chart" "${args[@]}"
+          helm template agentic-chat "$chart" "${args[@]}" --set-string image.digest="$digest" |
+            uv run --frozen python deploy/verify-image.py agentic-chat
+      - name: Build agent containers
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(src/agentic_platform/agent/*/Dockerfile)
+          for file in "${files[@]}"; do docker build -f "$file" .; done

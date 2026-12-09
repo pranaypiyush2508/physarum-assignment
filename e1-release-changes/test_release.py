@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as directory:
         )
         subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=repo, check=True)
         subprocess.run(
-            ["git", "apply", "--index", str(root / "release-tests" / patch)],
+            ["git", "apply", "--index", str(root / "e1-release-changes" / patch)],
             cwd=repo, check=True,
         )
         subprocess.run(["git", "diff", "--cached", "--check"], cwd=repo, check=True)

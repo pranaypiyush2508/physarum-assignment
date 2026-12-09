@@ -24,4 +24,4 @@
 - [ ] Enforce staging-only access before any write. Verify that the workload serving the smoke request runs the approved digest.
 - [ ] Resolve the platform’s four unit-test collection errors and 119 lint findings. Run the required pipeline checks and attach evidence from the three sign-off checks to the release record.
 
-**Delivery evidence** · [E1 design](E1_Safe_Shipping.md#e1--ship-an-agent-service-and-a-compute-change-in-the-same-week) · [ABCA patch](release-tests/abca-release-gates.patch) · [Platform patch](release-tests/platform-release-gates.patch) · [Recorded test results](release-tests/results.txt)
+**Delivery evidence** · [E1 design](E1_Safe_Shipping.md#e1--ship-an-agent-service-and-a-compute-change-in-the-same-week) · [ABCA patch](e1-release-changes/abca-release-gates.patch) · [Platform patch](e1-release-changes/platform-release-gates.patch) · [Recorded test results](e1-release-changes/results.txt)

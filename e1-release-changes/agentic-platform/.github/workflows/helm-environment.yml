@@ -1,0 +1,74 @@
+name: Promote reviewed agent release
+on:
+  workflow_call:
+    inputs:
+      target: {type: string, required: true}
+      digest: {type: string, required: true}
+      repository: {type: string, required: true}
+      head: {type: string, required: true}
+      previous-sha: {type: string, required: true}
+      baseline: {type: string, required: true}
+      staging-cluster: {type: string, required: false}
+      staging-database: {type: string, required: false}
+    outputs:
+      cluster:
+        value: ${{ jobs.deploy.outputs.cluster }}
+      database:
+        value: ${{ jobs.deploy.outputs.database }}
+jobs:
+  deploy:
+    environment: ${{ inputs.target }}
+    runs-on: [self-hosted, platform-release, "${{ inputs.target }}"]
+    outputs:
+      cluster: ${{ steps.rollout.outputs.cluster }}
+      database: ${{ steps.rollout.outputs.database }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify protected release entry point
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -eu
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
+          case "$TARGET" in staging|production) ;; *) exit 1 ;; esac
+      - name: Verify independent production approval
+        if: inputs.target == 'production'
+        run: .github/verify-release-review.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ format('{0} {1}@{2} {3} {4} {5}', github.sha, inputs.repository, inputs.digest, inputs.previous-sha, inputs.baseline, inputs.head) }}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ secrets.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: rollout
+        run: deploy/release-environment.sh
+        env:
+          STAGING_CLUSTER_ID: ${{ inputs.staging-cluster }}
+          STAGING_DB_WRITER: ${{ inputs.staging-database }}
+          ENVIRONMENT: ${{ inputs.target == 'production' && 'prod' || 'staging' }}
+          EXPECTED_ACCOUNT: ${{ vars.AWS_ACCOUNT_ID }}
+          EKS_CLUSTER: ${{ vars.EKS_CLUSTER }}
+          RELEASE_NAMESPACE: ${{ vars.RELEASE_NAMESPACE }}
+          RELEASE_REPOSITORY: ${{ inputs.repository }}
+          RELEASE_DIGEST: ${{ inputs.digest }}
+          DEPLOYED_REVISION: ${{ inputs.baseline }}
+          DEPLOYED_SHA: ${{ inputs.previous-sha }}
+          APPROVED_HEAD: ${{ inputs.head }}
+          PG_DATABASE: ${{ vars.PG_DATABASE }}
+          PG_USER: ${{ vars.PG_MIGRATION_USER }}
+          PG_WRITER_ENDPOINT: ${{ vars.PG_WRITER_ENDPOINT }}
+          PG_READER_ENDPOINT: ${{ vars.PG_READER_ENDPOINT }}
+          SMOKE_URL: ${{ vars.SMOKE_URL }}
+          MEMORY_URL: ${{ vars.MEMORY_URL }}
+          SMOKE_TOKEN: ${{ secrets.SMOKE_TOKEN }}

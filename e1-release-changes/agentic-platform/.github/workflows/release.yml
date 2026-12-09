@@ -1,0 +1,88 @@
+name: Release agentic-chat
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: platform-schema-release
+  cancel-in-progress: false
+jobs:
+  validate:
+    uses: ./.github/workflows/platform-pr.yml
+  publish:
+    needs: validate
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/ecr-push.yml
+    secrets:
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+  candidate:
+    needs: [validate, publish]
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.record.outputs.digest }}
+      repository: ${{ steps.record.outputs.repository }}
+      head: ${{ steps.record.outputs.head }}
+      baseline: ${{ steps.record.outputs.baseline }}
+      previous-sha: ${{ needs.validate.outputs.previous-sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: image-agentic-chat
+          path: candidate
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - run: uv sync --locked
+      - id: record
+        env:
+          BASELINE: ${{ needs.validate.outputs.baseline }}
+          PREVIOUS_SHA: ${{ needs.validate.outputs.previous-sha }}
+        run: |
+          set -euo pipefail
+          digest=$(jq -er --arg sha "$GITHUB_SHA" 'select(.service=="agentic-chat" and .commit==$sha) | .digest | select(test("^sha256:[a-f0-9]{64}$"))' candidate/image.json)
+          repository=$(jq -er '.repository | select(test("^[0-9]{12}[.]dkr[.]ecr[.][a-z0-9-]+[.]amazonaws[.]com/agentic-platform-agentic-chat$"))' candidate/image.json)
+          head=$(uv run --frozen python -c 'from alembic.config import Config; from alembic.script import ScriptDirectory; head, = ScriptDirectory.from_config(Config("alembic.ini")).get_heads(); print(head)')
+          [[ "$BASELINE" =~ ^[0-9a-f]+$ ]]
+          {
+            echo "repository=$repository"
+            echo "digest=$digest"
+            echo "head=$head"
+            echo "baseline=$BASELINE"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "Commit $GITHUB_SHA, image $repository@$digest, Alembic $BASELINE to $head"
+            echo "Production approval comment: approve $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT $GITHUB_SHA $repository@$digest $PREVIOUS_SHA $BASELINE $head"
+            git ls-tree HEAD k8s/helm/charts/agentic-service k8s/helm/values/releases
+          } >> "$GITHUB_STEP_SUMMARY"
+  staging:
+    needs: candidate
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/helm-environment.yml
+    with:
+      target: staging
+      digest: ${{ needs.candidate.outputs.digest }}
+      repository: ${{ needs.candidate.outputs.repository }}
+      head: ${{ needs.candidate.outputs.head }}
+      baseline: ${{ needs.candidate.outputs.baseline }}
+      previous-sha: ${{ needs.candidate.outputs.previous-sha }}
+  production:
+    needs: [staging, candidate]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/helm-environment.yml
+    with:
+      target: production
+      staging-cluster: ${{ needs.staging.outputs.cluster }}
+      staging-database: ${{ needs.staging.outputs.database }}
+      digest: ${{ needs.candidate.outputs.digest }}
+      repository: ${{ needs.candidate.outputs.repository }}
+      head: ${{ needs.candidate.outputs.head }}
+      baseline: ${{ needs.candidate.outputs.baseline }}
+      previous-sha: ${{ needs.candidate.outputs.previous-sha }}
