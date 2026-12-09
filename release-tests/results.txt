@@ -1,0 +1,46 @@
+ABCA and Helm release verification · local runs, 2026-12-09
+
+Repository-local gate tests, run by release-tests/test_release.py
+test_abca_execution_boundary (__main__.ReleaseGates.test_abca_execution_boundary) ... ok
+test_abca_queue_requires_all_three_checks (__main__.ReleaseGates.test_abca_queue_requires_all_three_checks) ... ok
+test_abca_staging_smoke (__main__.ReleaseGates.test_abca_staging_smoke) ... ok
+test_production_requires_staging_and_exact_candidate (__main__.ReleaseGates.test_production_requires_staging_and_exact_candidate) ... ok
+test_review_must_match_candidate_attempt_environment_and_reviewer (__main__.ReleaseGates.test_review_must_match_candidate_attempt_environment_and_reviewer) ... ok
+test_stateful_plan_requires_matching_successful_restore (__main__.ReleaseGates.test_stateful_plan_requires_matching_successful_restore) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 3.515s
+
+OK
+test_db_report_requires_executed_probes (__main__.ReleaseGates.test_db_report_requires_executed_probes) ... ok
+test_ecr_publishes_only_verified_build_digest (__main__.ReleaseGates.test_ecr_publishes_only_verified_build_digest) ... ok
+test_ecr_service_inventory (__main__.ReleaseGates.test_ecr_service_inventory) ... ok
+test_helm_renders_reviewed_digest (__main__.ReleaseGates.test_helm_renders_reviewed_digest) ... ok
+test_legacy_helm_failure_propagates (__main__.ReleaseGates.test_legacy_helm_failure_propagates) ... ok
+test_platform_recovery_boundary (__main__.ReleaseGates.test_platform_recovery_boundary) ... ok
+test_production_requires_staging_and_exact_candidate (__main__.ReleaseGates.test_production_requires_staging_and_exact_candidate) ... ok
+test_review_must_match_candidate_attempt_environment_and_reviewer (__main__.ReleaseGates.test_review_must_match_candidate_attempt_environment_and_reviewer) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 7.836s
+
+OK
+
+ABCA CDK  ·  Node 22.23.4, yarn test, repository coverage thresholds active
+Test Suites: 1 skipped, 298 passed, 298 of 299 total
+Tests:       42 skipped, 9808 passed, 9850 total
+Snapshots:   1 passed, 1 total
+Time:        495.592 s
+ECS synth exited 0. Synthetic account 123456789012, us-east-1, supplied AZ context, AWS lookups disabled. One ECS cluster; zero missing context keys.
+
+PostgreSQL 18 and pgvector · disposable loopback database
+Unchanged revision: 8 previous-version probes and 8 candidate probes passed.
+Synthetic additive revision: 8 previous-version probes and 8 candidate probes passed.
+Seed deletion after successful DDL: blocked. Stale revision, head substitution and lock contention: blocked.
+Approved nullable column committed. Unapproved column removal aborted and preserved the previous revision and column.
+
+Platform full make test: four collection errors importing absent diy_agent and pydanticai_agent modules, reproduced at d94cc2f.
+Platform Ruff: 119 findings at d94cc2f and in the modified source tree.
+Workflow definitions: actionlint passed for changed ABCA workflows and all platform workflows.
+Helm lint, client dry-run and chart render passed. AWS, Helm rollout and HTTP responses in failure-injection tests are simulated.
+Hosted approvals, ECR publication, live stack diff/update, EKS and Docker-backed emulator runs were not exercised.

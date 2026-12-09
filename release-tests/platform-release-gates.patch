@@ -1,0 +1,1514 @@
+diff --git a/.github/actionlint.yaml b/.github/actionlint.yaml
+new file mode 100644
+index 0000000..6b20bf6
+--- /dev/null
++++ b/.github/actionlint.yaml
+@@ -0,0 +1,5 @@
++self-hosted-runner:
++  labels:
++    - platform-release
++    - staging
++    - production
+diff --git a/.github/tests/test_release.py b/.github/tests/test_release.py
+new file mode 100644
+index 0000000..5855831
+--- /dev/null
++++ b/.github/tests/test_release.py
+@@ -0,0 +1,394 @@
++"""Local gate tests. AWS, Helm and HTTP responses are synthetic and all writes are logged."""
++
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++import yaml
++
++ROOT = Path(__file__).resolve().parents[2]
++DIGEST = "sha256:" + "a" * 64
++ACCOUNT = "123456789012"
++FAKE = r"""#!/usr/bin/env python3
++import json, os, sys
++from pathlib import Path
++name = Path(sys.argv[0]).name
++args = sys.argv[1:]
++case = os.environ["CASE"]
++log = Path(os.environ["LOG"])
++old = log.read_text()
++with log.open("a") as stream:
++    print(name, *args, file=stream)
++if name == "helm":
++    if args[0] == "status":
++        print(json.dumps(dict(version=7,info=dict(status="deployed"))))
++    elif args[0] == "get":
++        installed = "helm upgrade " in old and "helm rollback " not in old and case != "readiness"
++        digest = os.environ["RELEASE_DIGEST"] if installed and case != "wrong-image" else "sha256:" + "b"*64
++        image = "fixture:latest" if case == "mutable" else "fixture@" + digest
++        print(json.dumps(dict(kind="Deployment", metadata=dict(name="agentic-chat"),
++            spec=dict(template=dict(spec=dict(containers=[dict(name="agentic-service", image=image)]))))))
++    elif args[0] == "version":
++        print("v4.3.1" if case=="helm4" else "v3.18.0")
++    elif args[0] == "upgrade" and case == "readiness":
++        sys.exit(1)
++    elif args[0] == "rollback" and case == "rollback-failure":
++        sys.exit(1)
++elif name == "curl":
++    data = json.loads(args[args.index("--data")+1])
++    if "--write-out" in args:
++        print("200" if case == "public-route" else "401")
++        sys.exit(0)
++    if args[-1].endswith("upsert-session-context"):
++        print(json.dumps({"session_context": data["session_context"]}))
++        sys.exit(0)
++    if args[-1].endswith("get-session-context"):
++        session = data["session_id"]
++        wrong = case == "stale-memory" and "helm upgrade " in old and "helm rollback " not in old
++        print(json.dumps({"results":[{"session_id":session,"system_prompt":"stale" if wrong else session}]}))
++        sys.exit(0)
++    session = data["session_id"]
++    unhealthy = case in ("bad-smoke","rollback-failure") and "helm upgrade " in old and "helm rollback " not in old
++    print(json.dumps(dict(session_id=session, message=dict(role="assistant", content=[
++        dict(type="text", text="wrong" if unhealthy or case=="bad-baseline" else session)]))))
++"""
++
++
++class ReleaseGates(unittest.TestCase):
++    def setUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.tmp = Path(directory.name)
++        self.log = self.tmp / "calls"
++        self.log.touch()
++        for name in ("helm", "curl"):
++            executable = self.tmp / name
++            executable.write_text(FAKE)
++            executable.chmod(0o755)
++
++    def invoke(self, script, args, case, **overrides):
++        self.log.write_text("")
++        env = dict(
++            os.environ,
++            CASE=case,
++            PATH=str(self.tmp) + ":" + os.environ["PATH"],
++            LOG=str(self.log),
++            RELEASE_DIGEST=DIGEST,
++            RELEASE_NAMESPACE="staging",
++            RELEASE_CONTEXT="fixture",
++            RELEASE_VALUES="fixture.yaml",
++            SMOKE_TOKEN="synthetic",
++            MEMORY_URL="https://fixture.invalid/memory",
++            SMOKE_URL="https://fixture.invalid/invoke",
++        )
++        env.update(overrides)
++        result = subprocess.run(
++            [str(ROOT / script), *args],
++            cwd=ROOT,
++            env=env,
++            capture_output=True,
++            text=True,
++        )
++        return result.returncode, self.log.read_text()
++
++    def test_ecr_service_inventory(self):
++        jobs = yaml.safe_load((ROOT / ".github/workflows/ecr-push.yml").read_text())[
++            "jobs"
++        ]
++        discover = next(
++            step["run"]
++            for step in jobs["discover"]["steps"]
++            if step.get("id") == "services"
++        )
++        output = self.tmp / "outputs"
++        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REF="refs/heads/main")
++        subprocess.run([sys.executable, "-c", discover], cwd=ROOT, env=env, check=True)
++        matrix = json.loads(output.read_text().removeprefix("matrix="))["include"]
++        expected = {
++            str(p) for p in (ROOT / "src/agentic_platform").glob("*/*/Dockerfile")
++        }
++        found = {
++            str(
++                ROOT
++                / "src/agentic_platform"
++                / x["kind"]
++                / x["service"].replace("-", "_")
++                / "Dockerfile"
++            )
++            for x in matrix
++        }
++        self.assertEqual(found, expected)
++        self.assertTrue(found)
++        env["GITHUB_REF"] = "refs/heads/topic"
++        self.assertNotEqual(
++            subprocess.run(
++                [sys.executable, "-c", discover], cwd=ROOT, env=env, capture_output=True
++            ).returncode,
++            0,
++        )
++
++    def test_ecr_publishes_only_verified_build_digest(self):
++        jobs = yaml.safe_load((ROOT / ".github/workflows/ecr-push.yml").read_text())[
++            "jobs"
++        ]
++        publish = next(
++            step["run"]
++            for step in jobs["publish"]["steps"]
++            if step.get("name") == "Publish and verify image digest"
++        )
++        work = self.tmp / "checkout"
++        dockerfile = Path("src/agentic_platform/agent/agentic_chat/Dockerfile")
++        (work / dockerfile).parent.mkdir(parents=True)
++        (work / dockerfile).touch()
++        (work / "deploy").mkdir()
++        shutil.copy(ROOT / "deploy/build-container.sh", work / "deploy")
++        fake = self.tmp / "aws"
++        fake.write_text("""#!/bin/sh
++case "$1 $2" in
++ "sts get-caller-identity") echo 123456789012 ;;
++ "ecr describe-images") echo "$REMOTE_DIGEST" ;;
++ "ecr describe-repositories") echo "123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform-agentic-chat" ;;
++ "ecr get-login-password") echo fixture ;;
++ *) exit 1 ;;
++esac
++""")
++        fake.chmod(0o755)
++        fake = self.tmp / "docker"
++        fake.write_text("""#!/bin/sh
++case "$1" in
++ login) cat >/dev/null ;;
++ buildx) printf '{"containerimage.digest":"%s"}' "$DIGEST" > "$BUILD_METADATA_FILE" ;;
++ *) exit 1 ;;
++esac
++""")
++        fake.chmod(0o755)
++        for case, remote in (("wrong", "sha256:" + "b" * 64), ("healthy", DIGEST)):
++            with self.subTest(case=case):
++                env = dict(
++                    os.environ,
++                    PATH=str(self.tmp) + ":" + os.environ["PATH"],
++                    SERVICE="agentic-chat",
++                    KIND="agent",
++                    AWS_REGION="us-east-1",
++                    GITHUB_SHA="f" * 40,
++                    RUNNER_TEMP=str(self.tmp),
++                    REMOTE_DIGEST=remote,
++                    DIGEST=DIGEST,
++                )
++                result = subprocess.run(
++                    ["bash", "-c", publish],
++                    cwd=work,
++                    env=env,
++                    capture_output=True,
++                    text=True,
++                )
++                self.assertEqual(
++                    result.returncode == 0, case == "healthy", result.stderr
++                )
++                self.assertEqual((work / "image.json").exists(), case == "healthy")
++                if case == "healthy":
++                    self.assertEqual(
++                        json.loads((work / "image.json").read_text())["digest"], DIGEST
++                    )
++
++    def test_platform_recovery_boundary(self):
++        for case in (
++            "healthy",
++            "helm4",
++            "mutable",
++            "bad-baseline",
++            "public-route",
++            "stale-memory",
++            "bad-digest",
++            "readiness",
++            "bad-smoke",
++            "wrong-image",
++            "rollback-failure",
++        ):
++            with self.subTest(case=case):
++                code, calls = self.invoke(
++                    "deploy/deploy-application.sh",
++                    ["agentic-chat", "agent"],
++                    case,
++                    RELEASE_DIGEST="garbage" if case == "bad-digest" else DIGEST,
++                )
++                self.assertEqual(code == 0, case in ("healthy", "helm4"), calls)
++                upgraded = case not in (
++                    "mutable",
++                    "bad-baseline",
++                    "bad-digest",
++                    "public-route",
++                )
++                self.assertEqual("helm upgrade " in calls, upgraded)
++                if upgraded:
++                    self.assertIn(
++                        ("--rollback-on-failure" if case == "helm4" else "--atomic")
++                        + " --wait",
++                        calls,
++                    )
++                    self.assertIn("image.digest=" + DIGEST, calls)
++                self.assertEqual(
++                    "helm rollback agentic-chat 7" in calls,
++                    case
++                    in ("bad-smoke", "wrong-image", "rollback-failure", "stale-memory"),
++                )
++                if case == "bad-smoke":
++                    self.assertTrue(calls.splitlines()[-1].startswith("curl "))
++
++    def test_legacy_helm_failure_propagates(self):
++        code, calls = self.invoke(
++            "deploy/deploy-application.sh",
++            ["agentic-chat", "agent"],
++            "readiness",
++            RELEASE_DIGEST="",
++        )
++        self.assertNotEqual(code, 0)
++        self.assertIn("helm upgrade", calls)
++
++    def test_helm_renders_reviewed_digest(self):
++        args = [
++            "helm",
++            "template",
++            "agentic-chat",
++            "k8s/helm/charts/agentic-service",
++            "-f",
++            "k8s/helm/values/applications/agentic-chat-values.yaml",
++            "--namespace",
++            "staging",
++            "--set-string",
++            "aws.account=" + ACCOUNT,
++            "--set-string",
++            "aws.region=us-east-1",
++        ]
++        for value in (None, DIGEST, "invalid"):
++            with self.subTest(digest=value):
++                options = ["--set-string", "image.digest=" + value] if value else []
++                result = subprocess.run(
++                    args + options, cwd=ROOT, capture_output=True, text=True
++                )
++                self.assertEqual(result.returncode == 0, value != "invalid")
++                if result.returncode == 0:
++                    deploy = next(
++                        doc
++                        for doc in yaml.safe_load_all(result.stdout)
++                        if doc and doc["kind"] == "Deployment"
++                    )
++                    self.assertEqual(deploy["metadata"]["namespace"], "staging")
++                    self.assertEqual(
++                        deploy["spec"]["template"]["spec"]["containers"][0]["image"],
++                        f"{ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com/agentic-platform-agentic-chat"
++                        + ("@" + value if value else ":latest"),
++                    )
++
++    def test_db_report_requires_executed_probes(self):
++        first = '<testcase name="test_owner_can_read_and_update_own_session"/>'
++        second = '<testcase name="test_attacker_cannot_read_victim_memories"/>'
++        for case, body in {
++            "healthy": first + second,
++            "empty": "",
++            "missing": first,
++            "skipped": first + second + "<testcase><skipped/></testcase>",
++            "failed": first + second + "<testcase><failure/></testcase>",
++        }.items():
++            with self.subTest(case=case):
++                report = self.tmp / "report.xml"
++                report.write_text("<testsuite>" + body + "</testsuite>")
++                result = subprocess.run(
++                    ["python3", "deploy/check-db-report.py", str(report)],
++                    cwd=ROOT,
++                    capture_output=True,
++                )
++                self.assertEqual(result.returncode == 0, case == "healthy")
++
++    def test_review_must_match_candidate_attempt_environment_and_reviewer(self):
++        gh = self.tmp / "gh"
++        gh.write_text("""#!/bin/sh
++case "$2" in
++  */environments/production) cat "$RULE_FIXTURE" ;;
++  */approvals) cat "$REVIEW_FIXTURE" ;;
++  *) exit 1 ;;
++esac
++""")
++        gh.chmod(0o755)
++        for case in (
++            "approved",
++            "missing",
++            "rejected",
++            "other candidate",
++            "previous attempt",
++            "self approved",
++            "rerunner approved",
++            "bot",
++            "staging only",
++            "unprotected",
++            "self review enabled",
++        ):
++            with self.subTest(case=case):
++                review = {
++                    "comment": "approve 9/2 reviewed-candidate",
++                    "state": "approved",
++                    "user": {"type": "User", "login": "owner"},
++                    "environments": [{"name": "production"}],
++                }
++                if case == "rejected":
++                    review["state"] = "rejected"
++                if case == "other candidate":
++                    review["comment"] = "approve 9/2 other"
++                if case == "previous attempt":
++                    review["comment"] = "approve 9/1 reviewed-candidate"
++                if case == "self approved":
++                    review["user"]["login"] = "requester"
++                if case == "rerunner approved":
++                    review["user"]["login"] = "rerunner"
++                if case == "bot":
++                    review["user"]["type"] = "Bot"
++                if case == "staging only":
++                    review["environments"][0]["name"] = "staging"
++                rules = self.tmp / "rules.json"
++                rule = {
++                    "type": "required_reviewers",
++                    "prevent_self_review": case != "self review enabled",
++                    "reviewers": [{"type": "Team"}],
++                }
++                rules.write_text(
++                    json.dumps(
++                        {"protection_rules": [] if case == "unprotected" else [rule]}
++                    )
++                )
++                fixture = self.tmp / "review.json"
++                fixture.write_text(json.dumps([] if case == "missing" else [review]))
++                code, _ = self.invoke(
++                    ".github/verify-release-review.sh",
++                    [],
++                    case,
++                    GH_TOKEN="fixture",
++                    CANDIDATE="reviewed-candidate",
++                    GITHUB_ACTOR="requester",
++                    GITHUB_TRIGGERING_ACTOR="rerunner",
++                    GITHUB_REPOSITORY="fixture/repo",
++                    GITHUB_RUN_ID="9",
++                    GITHUB_RUN_ATTEMPT="2",
++                    REVIEW_FIXTURE=str(fixture),
++                    RULE_FIXTURE=str(rules),
++                )
++                self.assertEqual(code == 0, case == "approved")
++
++    def test_production_requires_staging_and_exact_candidate(self):
++        jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())[
++            "jobs"
++        ]
++        self.assertEqual(set(jobs["production"]["needs"]), {"candidate", "staging"})
++        for key in ("repository", "digest", "head", "baseline", "previous-sha"):
++            self.assertEqual(
++                jobs["production"]["with"][key], jobs["staging"]["with"][key]
++            )
++        self.assertEqual(jobs["production"]["with"]["target"], "production")
++        self.assertEqual(jobs["publish"]["needs"], "validate")
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/.github/verify-release-review.sh b/.github/verify-release-review.sh
+new file mode 100755
+index 0000000..723c3da
+--- /dev/null
++++ b/.github/verify-release-review.sh
+@@ -0,0 +1,14 @@
++#!/usr/bin/env bash
++# GitHub supplies the review record. Bind it to this attempt and candidate.
++set -euo pipefail
++: "${GH_TOKEN:?}" "${CANDIDATE:?}" "${GITHUB_ACTOR:?}" "${GITHUB_TRIGGERING_ACTOR:?}"
++gh api "repos/$GITHUB_REPOSITORY/environments/production" |
++    jq -e 'any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length > 0))' >/dev/null
++record="approve $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT $CANDIDATE"
++gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
++    jq -e --arg record "$record" --arg actor "$GITHUB_ACTOR" --arg trigger "$GITHUB_TRIGGERING_ACTOR" '
++        any(.[]; .state == "approved" and .comment == $record and .user.type == "User"
++            and (.user.login | type == "string" and length > 0)
++            and .user.login != $actor and .user.login != $trigger
++            and any(.environments[]; .name == "production"))
++    ' >/dev/null
+diff --git a/.github/workflows/ecr-push.yml b/.github/workflows/ecr-push.yml
+index ebdd516..a2a5e59 100644
+--- a/.github/workflows/ecr-push.yml
++++ b/.github/workflows/ecr-push.yml
+@@ -1,262 +1,75 @@
+ name: Build and Push Services
+-
+-# Workflow is currently disabled - uncomment 'on:' section below to re-enable
+ on:
+-  workflow_dispatch: # This allows manual triggering only, but won't auto-trigger
+-
+-# on:
+-#   push:
+-#     branches: [ main, develop ]
+-#     tags: [ 'v*' ]
+-#   pull_request:
+-#     branches: [ main ]
+-#   workflow_dispatch:
+-#     inputs:
+-#       services:
+-#         description: 'Services to build (comma-separated, or "all")'
+-#         required: false
+-#         default: 'changed'
+-#         type: string
+-
+-env:
+-  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+-
++  workflow_dispatch:
++  workflow_call:
++    secrets:
++      AWS_ROLE_ARN:
++        required: true
++permissions:
++  contents: read
+ jobs:
+-  detect-changes:
+-    name: Detect Changed Services
++  discover:
+     runs-on: ubuntu-latest
+     outputs:
+-      services: ${{ steps.set-services.outputs.services }}
+-      matrix: ${{ steps.set-services.outputs.matrix }}
+-    
+-    permissions:
+-      id-token: write
+-      contents: read
+-    
++      matrix: ${{ steps.services.outputs.matrix }}
+     steps:
+-    - name: Checkout code
+-      uses: actions/checkout@v4
+-      with:
+-        fetch-depth: 0
+-
+-    - name: Configure AWS credentials
+-      uses: aws-actions/configure-aws-credentials@v4
+-      with:
+-        role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+-        role-session-name: GitHubActions-DetectChanges-${{ github.run_id }}
+-        aws-region: ${{ env.AWS_REGION }}
+-
+-    - name: Auto-discover services and detect changes
+-      id: set-services
+-      run: |
+-        # Auto-discover all services from docker directory
+-        ALL_SERVICES=()
+-        if [[ -d "docker" ]]; then
+-          for service_dir in docker/*/; do
+-            if [[ -f "$service_dir/Dockerfile" ]]; then
+-              service_name=$(basename "$service_dir")
+-              ALL_SERVICES+=("$service_name")
+-            fi
+-          done
+-        fi
+-        
+-        # Sort for consistent output
+-        ALL_SERVICES=($(printf '%s\n' "${ALL_SERVICES[@]}" | sort))
+-        
+-        echo "Auto-discovered services: ${ALL_SERVICES[*]}"
+-        
+-        CHANGED_SERVICES=()
+-        MISSING_REPO_SERVICES=()
+-        
+-        # Check for missing ECR repositories (cold start problem)
+-        echo "Checking for missing ECR repositories..."
+-        for service in "${ALL_SERVICES[@]}"; do
+-          ECR_REPO_NAME="agentic-platform-${service}"
+-          echo "Checking repository: $ECR_REPO_NAME"
+-          
+-          if ! aws ecr describe-repositories --repository-names "$ECR_REPO_NAME" --region "${{ env.AWS_REGION }}" >/dev/null 2>&1; then
+-            echo "❄️ Missing ECR repository for service: $service"
+-            MISSING_REPO_SERVICES+=("$service")
+-          else
+-            echo "✅ ECR repository exists for service: $service"
+-          fi
+-        done
+-        
+-        # Handle manual trigger
+-        if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+-          INPUT="${{ github.event.inputs.services }}"
+-          if [[ "$INPUT" == "all" ]]; then
+-            CHANGED_SERVICES=("${ALL_SERVICES[@]}")
+-          elif [[ "$INPUT" == "changed" ]]; then
+-            # Fall through to change detection
+-            INPUT=""
+-          else
+-            IFS=',' read -ra CHANGED_SERVICES <<< "$INPUT"
+-          fi
+-        fi
+-        
+-        # Use change detection if not manually specified
+-        if [[ ${#CHANGED_SERVICES[@]} -eq 0 ]]; then
+-          # Get changed files
+-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+-            CHANGED_FILES=$(git diff --name-only ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }})
+-          else
+-            if [[ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]]; then
+-              # New branch or first commit
+-              CHANGED_FILES=$(git diff --name-only HEAD~1 2>/dev/null || git ls-tree -r --name-only HEAD)
+-            else
+-              CHANGED_FILES=$(git diff --name-only ${{ github.event.before }}..${{ github.sha }})
+-            fi
+-          fi
+-          
+-          echo "Changed files:"
+-          echo "$CHANGED_FILES"
+-          
+-          # Check for core changes that affect ALL services
+-          if echo "$CHANGED_FILES" | grep -E "(^|/)src/agentic_platform/core/|requirements\.txt|pyproject\.toml|package\.json|yarn\.lock" >/dev/null; then
+-            echo "Core changes detected - building all services"
+-            CHANGED_SERVICES=("${ALL_SERVICES[@]}")
+-          else
+-            # Check each discovered service for changes
+-            for service in "${ALL_SERVICES[@]}"; do
+-              echo "Checking service: $service"
+-              
+-              # Convert service name to match both hyphens and underscores
+-              service_pattern=$(echo "$service" | sed 's/-/_/g')
+-              service_pattern_alt=$(echo "$service" | sed 's/_/-/g')
+-              
+-              # Check multiple patterns separately for better debugging
+-              DOCKER_MATCH=$(echo "$CHANGED_FILES" | grep "docker/${service}/" || true)
+-              SERVICE_MATCH=$(echo "$CHANGED_FILES" | grep -E "src/agentic_platform/service.*(${service}|${service_pattern}|${service_pattern_alt})" || true)
+-              CHAT_MATCH=$(echo "$CHANGED_FILES" | grep -E "src/agentic_platform/chat.*(${service}|${service_pattern}|${service_pattern_alt})" || true)
+-              WORKFLOW_MATCH=$(echo "$CHANGED_FILES" | grep -E "src/agentic_platform/workflow.*(${service}|${service_pattern}|${service_pattern_alt})" || true)
+-              AGENT_MATCH=$(echo "$CHANGED_FILES" | grep -E "src/agentic_platform/agent.*(${service}|${service_pattern}|${service_pattern_alt})" || true)
+-              
+-              if [[ -n "$DOCKER_MATCH" || -n "$SERVICE_MATCH" || -n "$CHAT_MATCH" || -n "$WORKFLOW_MATCH" || -n "$AGENT_MATCH" ]]; then
+-                echo "✅ Changes detected for service: $service"
+-                [[ -n "$DOCKER_MATCH" ]] && echo "  - Docker: $DOCKER_MATCH"
+-                [[ -n "$SERVICE_MATCH" ]] && echo "  - Service: $SERVICE_MATCH"
+-                [[ -n "$CHAT_MATCH" ]] && echo "  - Chat: $CHAT_MATCH"
+-                [[ -n "$WORKFLOW_MATCH" ]] && echo "  - Workflow: $WORKFLOW_MATCH"
+-                [[ -n "$AGENT_MATCH" ]] && echo "  - Agent: $AGENT_MATCH"
+-                CHANGED_SERVICES+=("$service")
+-              else
+-                echo "❌ No changes for service: $service"
+-              fi
+-            done
+-          fi
+-        fi
+-        
+-        # Combine changed services and missing repo services
+-        ALL_SERVICES_TO_BUILD=()
+-        ALL_SERVICES_TO_BUILD+=("${CHANGED_SERVICES[@]}")
+-        ALL_SERVICES_TO_BUILD+=("${MISSING_REPO_SERVICES[@]}")
+-        
+-        # Remove duplicates
+-        UNIQUE_SERVICES=($(printf "%s\n" "${ALL_SERVICES_TO_BUILD[@]}" | sort -u))
+-        
+-        if [[ ${#UNIQUE_SERVICES[@]} -eq 0 ]]; then
+-          echo "No services to build"
+-          echo "services=[]" >> $GITHUB_OUTPUT
+-          echo "matrix={\"include\":[]}" >> $GITHUB_OUTPUT
+-        else
+-          echo "Services to build: ${UNIQUE_SERVICES[*]}"
+-          
+-          # Show reasons for building
+-          echo "Build reasons:"
+-          for service in "${UNIQUE_SERVICES[@]}"; do
+-            REASONS=()
+-            # Check if it's in changed services
+-            for changed in "${CHANGED_SERVICES[@]}"; do
+-              if [[ "$service" == "$changed" ]]; then
+-                REASONS+=("code changes")
+-                break
+-              fi
+-            done
+-            # Check if it's in missing repo services
+-            for missing in "${MISSING_REPO_SERVICES[@]}"; do
+-              if [[ "$service" == "$missing" ]]; then
+-                REASONS+=("missing ECR repository")
+-                break
+-              fi
+-            done
+-            echo "  - $service: ${REASONS[*]}"
+-          done
+-          
+-          # Output as JSON - use jq to ensure proper formatting
+-          SERVICES_JSON=$(printf '%s\n' "${UNIQUE_SERVICES[@]}" | jq -R . | jq -s -c .)
+-          echo "services=${SERVICES_JSON}" >> $GITHUB_OUTPUT
+-          
+-          # Create matrix - ensure proper JSON formatting
+-          MATRIX_JSON="{"
+-          MATRIX_JSON+='"include":['
+-          for i in "${!UNIQUE_SERVICES[@]}"; do
+-            if [[ $i -gt 0 ]]; then
+-              MATRIX_JSON+=","
+-            fi
+-            MATRIX_JSON+="{\"service\":\"${UNIQUE_SERVICES[$i]}\"}"
+-          done
+-          MATRIX_JSON+="]}"
+-          
+-          echo "matrix=${MATRIX_JSON}" >> $GITHUB_OUTPUT
+-          
+-          # Debug output
+-          echo "Generated JSON:"
+-          echo "services=${SERVICES_JSON}"
+-          echo "matrix=${MATRIX_JSON}"
+-        fi
+-
+-  build-and-push:
+-    name: Build ${{ matrix.service }}
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
++      - id: services
++        shell: python
++        run: |
++          import json, os
++          from pathlib import Path
++          if os.environ["GITHUB_REF"] != "refs/heads/main":
++              raise SystemExit("ECR publication requires the protected main branch")
++          services = []
++          for kind in ("agent", "service", "mcp_server", "workflow", "chat"):
++              for dockerfile in sorted(Path("src/agentic_platform", kind).glob("*/Dockerfile")):
++                  services.append({"kind": kind, "service": dockerfile.parent.name.replace("_", "-")})
++          names = {item["service"] for item in services}
++          if not services or len(names) != len(services):
++              raise SystemExit("Empty or ambiguous service inventory")
++          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
++              print("matrix=" + json.dumps({"include": services}), file=out)
++  publish:
++    needs: discover
++    if: github.ref == 'refs/heads/main'
+     runs-on: ubuntu-latest
+-    needs: detect-changes
+-    if: fromJson(needs.detect-changes.outputs.services)[0] != null
+-    
+-    strategy:
+-      matrix: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+-      fail-fast: false
+-    
+     permissions:
+-      id-token: write
+       contents: read
+-    
+-    steps:
+-    - name: Checkout code
+-      uses: actions/checkout@v4
+-
+-    - name: Configure AWS credentials
+-      uses: aws-actions/configure-aws-credentials@v4
+-      with:
+-        role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+-        role-session-name: GitHubActions-${{ matrix.service }}-${{ github.run_id }}
+-        aws-region: ${{ env.AWS_REGION }}
+-
+-    - name: Build and push ${{ matrix.service }}
+-      run: |
+-        # Make script executable and run it
+-        chmod +x ./deploy/build-container.sh
+-        ./deploy/build-container.sh "${{ matrix.service }}"
+-
+-  summary:
+-    name: Build Summary
+-    runs-on: ubuntu-latest
+-    needs: [detect-changes, build-and-push]
+-    if: always()
+-    
++      id-token: write
++    strategy:
++      fail-fast: false
++      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
++    env:
++      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
++      SERVICE: ${{ matrix.service }}
++      KIND: ${{ matrix.kind }}
+     steps:
+-    - name: Generate summary
+-      run: |
+-        echo "## 🚀 Agentic Platform Build Summary" >> $GITHUB_STEP_SUMMARY
+-        
+-        SERVICES='${{ needs.detect-changes.outputs.services }}'
+-        if [[ "$SERVICES" == "[]" || "$SERVICES" == "" ]]; then
+-          echo "**No services required building** ✨" >> $GITHUB_STEP_SUMMARY
+-          echo "" >> $GITHUB_STEP_SUMMARY
+-          echo "No changes detected in service-specific files or core dependencies, and all ECR repositories exist." >> $GITHUB_STEP_SUMMARY
+-        else
+-          echo "**Services Built Successfully:**" >> $GITHUB_STEP_SUMMARY
+-          echo "" >> $GITHUB_STEP_SUMMARY
+-          echo '${{ needs.detect-changes.outputs.services }}' | jq -r '.[]' | while read service; do
+-            echo "- 🐳 **agentic-platform-$service**: Pushed to ECR" >> $GITHUB_STEP_SUMMARY
+-          done
+-        fi
+\ No newline at end of file
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
++      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
++      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
++      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
++        with:
++          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
++          aws-region: ${{ env.AWS_REGION }}
++      - name: Publish and verify image digest
++        shell: bash
++        run: |
++          set -euo pipefail
++          export IMAGE_TAG="$GITHUB_SHA" BUILD_METADATA_FILE="$RUNNER_TEMP/metadata.json"
++          ./deploy/build-container.sh "$SERVICE" "$KIND"
++          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$BUILD_METADATA_FILE")
++          remote=$(aws ecr describe-images --repository-name "agentic-platform-$SERVICE" \
++            --image-ids "imageTag=$IMAGE_TAG" --query 'imageDetails[0].imageDigest' --output text)
++          test "$remote" = "$digest"
++          repository=$(aws ecr describe-repositories --repository-names "agentic-platform-$SERVICE" --query 'repositories[0].repositoryUri' --output text)
++          jq -n --arg repository "$repository" --arg service "$SERVICE" --arg sha "$GITHUB_SHA" --arg digest "$digest" \
++            '{service:$service,commit:$sha,digest:$digest,repository:$repository}' > image.json
++      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
++        with:
++          name: image-${{ matrix.service }}
++          path: image.json
+diff --git a/.github/workflows/helm-environment.yml b/.github/workflows/helm-environment.yml
+new file mode 100644
+index 0000000..9aa1be2
+--- /dev/null
++++ b/.github/workflows/helm-environment.yml
+@@ -0,0 +1,74 @@
++name: Promote reviewed agent release
++on:
++  workflow_call:
++    inputs:
++      target: {type: string, required: true}
++      digest: {type: string, required: true}
++      repository: {type: string, required: true}
++      head: {type: string, required: true}
++      previous-sha: {type: string, required: true}
++      baseline: {type: string, required: true}
++      staging-cluster: {type: string, required: false}
++      staging-database: {type: string, required: false}
++    outputs:
++      cluster:
++        value: ${{ jobs.deploy.outputs.cluster }}
++      database:
++        value: ${{ jobs.deploy.outputs.database }}
++jobs:
++  deploy:
++    environment: ${{ inputs.target }}
++    runs-on: [self-hosted, platform-release, "${{ inputs.target }}"]
++    outputs:
++      cluster: ${{ steps.rollout.outputs.cluster }}
++      database: ${{ steps.rollout.outputs.database }}
++    timeout-minutes: 45
++    permissions:
++      contents: read
++      actions: read
++      id-token: write
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
++      - name: Verify protected release entry point
++        env:
++          TARGET: ${{ inputs.target }}
++        run: |
++          set -eu
++          test "$GITHUB_REF" = refs/heads/main
++          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
++          case "$TARGET" in staging|production) ;; *) exit 1 ;; esac
++      - name: Verify independent production approval
++        if: inputs.target == 'production'
++        run: .github/verify-release-review.sh
++        env:
++          GH_TOKEN: ${{ github.token }}
++          CANDIDATE: ${{ format('{0} {1}@{2} {3} {4} {5}', github.sha, inputs.repository, inputs.digest, inputs.previous-sha, inputs.baseline, inputs.head) }}
++      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
++      - run: uv sync --locked
++      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
++        with:
++          role-to-assume: ${{ secrets.DEPLOY_ROLE_ARN }}
++          aws-region: ${{ vars.AWS_REGION }}
++      - id: rollout
++        run: deploy/release-environment.sh
++        env:
++          STAGING_CLUSTER_ID: ${{ inputs.staging-cluster }}
++          STAGING_DB_WRITER: ${{ inputs.staging-database }}
++          ENVIRONMENT: ${{ inputs.target == 'production' && 'prod' || 'staging' }}
++          EXPECTED_ACCOUNT: ${{ vars.AWS_ACCOUNT_ID }}
++          EKS_CLUSTER: ${{ vars.EKS_CLUSTER }}
++          RELEASE_NAMESPACE: ${{ vars.RELEASE_NAMESPACE }}
++          RELEASE_REPOSITORY: ${{ inputs.repository }}
++          RELEASE_DIGEST: ${{ inputs.digest }}
++          DEPLOYED_REVISION: ${{ inputs.baseline }}
++          DEPLOYED_SHA: ${{ inputs.previous-sha }}
++          APPROVED_HEAD: ${{ inputs.head }}
++          PG_DATABASE: ${{ vars.PG_DATABASE }}
++          PG_USER: ${{ vars.PG_MIGRATION_USER }}
++          PG_WRITER_ENDPOINT: ${{ vars.PG_WRITER_ENDPOINT }}
++          PG_READER_ENDPOINT: ${{ vars.PG_READER_ENDPOINT }}
++          SMOKE_URL: ${{ vars.SMOKE_URL }}
++          MEMORY_URL: ${{ vars.MEMORY_URL }}
++          SMOKE_TOKEN: ${{ secrets.SMOKE_TOKEN }}
+diff --git a/.github/workflows/platform-pr.yml b/.github/workflows/platform-pr.yml
+new file mode 100644
+index 0000000..65389fa
+--- /dev/null
++++ b/.github/workflows/platform-pr.yml
+@@ -0,0 +1,103 @@
++name: Platform PR validation
++on:
++  pull_request:
++  merge_group:
++  workflow_dispatch:
++  workflow_call:
++    outputs:
++      baseline:
++        value: ${{ jobs.migration-compatibility.outputs.baseline }}
++      previous-sha:
++        value: ${{ jobs.migration-compatibility.outputs.previous-sha }}
++permissions:
++  contents: read
++jobs:
++  migration-compatibility:
++    outputs:
++      baseline: ${{ steps.rehearsal.outputs.baseline }}
++      previous-sha: ${{ steps.rehearsal.outputs.previous-sha }}
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    services:
++      postgres:
++        image: pgvector/pgvector:pg16
++        ports: ['5432:5432']
++        env:
++          POSTGRES_DB: rehearsal
++          POSTGRES_PASSWORD: local-rehearsal
++        options: --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 12
++    env:
++      ENVIRONMENT: local
++      PG_CONNECTION_URL: localhost:5432
++      PG_USER: postgres
++      PG_READ_ONLY_USER: postgres
++      PG_PASSWORD: local-rehearsal
++      PG_READ_ONLY_PASSWORD: local-rehearsal
++      PG_DATABASE: rehearsal
++      PGOPTIONS: '-c lock_timeout=5s -c statement_timeout=60s'
++      AWS_DEFAULT_REGION: us-east-1
++      AWS_EC2_METADATA_DISABLED: 'true'
++      DEPLOYED_SHA: ${{ vars.PLATFORM_DEPLOYED_SHA }}
++      DEPLOYED_REVISION: ${{ vars.PLATFORM_ALEMBIC_REVISION }}
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          path: candidate
++          persist-credentials: false
++      - name: Require deployed baseline
++        shell: bash
++        run: |
++          [[ "$DEPLOYED_SHA" =~ ^[0-9a-f]{40}$ ]]
++          [[ "$DEPLOYED_REVISION" =~ ^[0-9a-f]+$ ]]
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          ref: ${{ env.DEPLOYED_SHA }}
++          path: previous
++          persist-credentials: false
++      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
++      - id: rehearsal
++        name: Migrate from deployed revision and exercise both versions
++        shell: bash
++        run: |
++          set -euo pipefail
++          for tree in previous candidate; do (cd "$tree" && uv sync --locked); done
++          candidate/deploy/rehearse-migration.sh previous candidate
++          {
++            echo "baseline=$DEPLOYED_REVISION"
++            echo "previous-sha=$DEPLOYED_SHA"
++          } >> "$GITHUB_OUTPUT"
++  validate:
++    runs-on: ubuntu-latest
++    timeout-minutes: 30
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
++      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
++      - run: uv sync --locked
++      - run: uv run --frozen python .github/tests/test_release.py
++      - run: make lint
++      - if: ${{ !cancelled() }}
++        run: make test-unit
++      - name: Scan for secrets
++        if: ${{ !cancelled() }}
++        run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.24.3 dir --redact /repo
++      - name: Render candidate chart with synthetic account and region
++        if: ${{ !cancelled() }}
++        shell: bash
++        run: |
++          set -euo pipefail
++          chart=k8s/helm/charts/agentic-service
++          args=(-f k8s/helm/values/applications/agentic-chat-values.yaml --namespace staging
++            --set-string aws.account=111122223333 --set-string aws.region=us-east-1)
++          digest="sha256:$(printf '%064d' 0)"
++          helm lint "$chart" "${args[@]}"
++          helm template agentic-chat "$chart" "${args[@]}" --set-string image.digest="$digest" |
++            uv run --frozen python deploy/verify-image.py agentic-chat
++      - name: Build agent containers
++        if: ${{ !cancelled() }}
++        shell: bash
++        run: |
++          set -euo pipefail
++          files=(src/agentic_platform/agent/*/Dockerfile)
++          for file in "${files[@]}"; do docker build -f "$file" .; done
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+new file mode 100644
+index 0000000..000f614
+--- /dev/null
++++ b/.github/workflows/release.yml
+@@ -0,0 +1,88 @@
++name: Release agentic-chat
++on: workflow_dispatch
++permissions:
++  contents: read
++concurrency:
++  group: platform-schema-release
++  cancel-in-progress: false
++jobs:
++  validate:
++    uses: ./.github/workflows/platform-pr.yml
++  publish:
++    needs: validate
++    permissions:
++      contents: read
++      id-token: write
++    uses: ./.github/workflows/ecr-push.yml
++    secrets:
++      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
++  candidate:
++    needs: [validate, publish]
++    runs-on: ubuntu-latest
++    outputs:
++      digest: ${{ steps.record.outputs.digest }}
++      repository: ${{ steps.record.outputs.repository }}
++      head: ${{ steps.record.outputs.head }}
++      baseline: ${{ steps.record.outputs.baseline }}
++      previous-sha: ${{ needs.validate.outputs.previous-sha }}
++    steps:
++      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
++        with:
++          persist-credentials: false
++      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
++        with:
++          name: image-agentic-chat
++          path: candidate
++      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
++      - run: uv sync --locked
++      - id: record
++        env:
++          BASELINE: ${{ needs.validate.outputs.baseline }}
++          PREVIOUS_SHA: ${{ needs.validate.outputs.previous-sha }}
++        run: |
++          set -euo pipefail
++          digest=$(jq -er --arg sha "$GITHUB_SHA" 'select(.service=="agentic-chat" and .commit==$sha) | .digest | select(test("^sha256:[a-f0-9]{64}$"))' candidate/image.json)
++          repository=$(jq -er '.repository | select(test("^[0-9]{12}[.]dkr[.]ecr[.][a-z0-9-]+[.]amazonaws[.]com/agentic-platform-agentic-chat$"))' candidate/image.json)
++          head=$(uv run --frozen python -c 'from alembic.config import Config; from alembic.script import ScriptDirectory; head, = ScriptDirectory.from_config(Config("alembic.ini")).get_heads(); print(head)')
++          [[ "$BASELINE" =~ ^[0-9a-f]+$ ]]
++          {
++            echo "repository=$repository"
++            echo "digest=$digest"
++            echo "head=$head"
++            echo "baseline=$BASELINE"
++          } >> "$GITHUB_OUTPUT"
++          {
++            echo "Commit $GITHUB_SHA, image $repository@$digest, Alembic $BASELINE to $head"
++            echo "Production approval comment: approve $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT $GITHUB_SHA $repository@$digest $PREVIOUS_SHA $BASELINE $head"
++            git ls-tree HEAD k8s/helm/charts/agentic-service k8s/helm/values/releases
++          } >> "$GITHUB_STEP_SUMMARY"
++  staging:
++    needs: candidate
++    permissions:
++      contents: read
++      actions: read
++      id-token: write
++    uses: ./.github/workflows/helm-environment.yml
++    with:
++      target: staging
++      digest: ${{ needs.candidate.outputs.digest }}
++      repository: ${{ needs.candidate.outputs.repository }}
++      head: ${{ needs.candidate.outputs.head }}
++      baseline: ${{ needs.candidate.outputs.baseline }}
++      previous-sha: ${{ needs.candidate.outputs.previous-sha }}
++  production:
++    needs: [staging, candidate]
++    permissions:
++      contents: read
++      actions: read
++      id-token: write
++    uses: ./.github/workflows/helm-environment.yml
++    with:
++      target: production
++      staging-cluster: ${{ needs.staging.outputs.cluster }}
++      staging-database: ${{ needs.staging.outputs.database }}
++      digest: ${{ needs.candidate.outputs.digest }}
++      repository: ${{ needs.candidate.outputs.repository }}
++      head: ${{ needs.candidate.outputs.head }}
++      baseline: ${{ needs.candidate.outputs.baseline }}
++      previous-sha: ${{ needs.candidate.outputs.previous-sha }}
+diff --git a/alembic/env.py b/alembic/env.py
+index 36cc43a..dc7a374 100644
+--- a/alembic/env.py
++++ b/alembic/env.py
+@@ -1,3 +1,4 @@
++from contextlib import nullcontext
+ from logging.config import fileConfig
+ from alembic import context
+ 
+@@ -29,8 +30,8 @@ def run_migrations_offline() -> None:
+ 
+ def run_migrations_online() -> None:
+     """Run migrations in 'online' mode using the existing connection."""
+-    # Use your existing connection for migrations
+-    with write_postgres_db.connect() as connection:
++    supplied = config.attributes.get("connection")
++    with (nullcontext(supplied) if supplied is not None else write_postgres_db.connect()) as connection:
+         context.configure(
+             connection=connection,
+             target_metadata=None,  # No ORM metadata
+@@ -42,4 +43,4 @@ def run_migrations_online() -> None:
+ if context.is_offline_mode():
+     run_migrations_offline()
+ else:
+-    run_migrations_online()
+\ No newline at end of file
++    run_migrations_online()
+diff --git a/deploy/build-container.sh b/deploy/build-container.sh
+index a66feef..15a148e 100755
+--- a/deploy/build-container.sh
++++ b/deploy/build-container.sh
+@@ -61,7 +61,7 @@ if [[ -z "$AWS_REGION" ]]; then
+ fi
+ 
+ ECR_REPO_NAME="agentic-platform-${SERVICE_NAME}"  # Repository name based on service
+-IMAGE_TAG="latest"  # Using latest tag
++IMAGE_TAG=${IMAGE_TAG:-latest}
+ 
+ # Get AWS account ID - handle both local and CI
+ if command -v aws &> /dev/null; then
+@@ -111,11 +111,15 @@ fi
+ 
+ # Build and push Docker image
+ echo "Building and pushing Docker image..."
+-docker buildx build --platform linux/amd64,linux/arm64 -t "$ECR_REPO_URI:$IMAGE_TAG" -f "$DOCKERFILE_PATH" --push .
++metadata_args=()
++if [[ -n "${BUILD_METADATA_FILE:-}" ]]; then
++    metadata_args+=(--metadata-file "$BUILD_METADATA_FILE")
++fi
++docker buildx build "${metadata_args[@]}" --platform linux/amd64,linux/arm64 -t "$ECR_REPO_URI:$IMAGE_TAG" -f "$DOCKERFILE_PATH" --push .
+ 
+ if [ $? -ne 0 ]; then
+     echo "Error: Failed to push to ECR"
+     exit 1
+ fi
+ 
+-echo "Done! Image pushed to: $ECR_REPO_URI:$IMAGE_TAG"
+\ No newline at end of file
++echo "Done! Image pushed to: $ECR_REPO_URI:$IMAGE_TAG"
+diff --git a/deploy/check-db-report.py b/deploy/check-db-report.py
+new file mode 100644
+index 0000000..7f11513
+--- /dev/null
++++ b/deploy/check-db-report.py
+@@ -0,0 +1,19 @@
++"""Fail the release when required live Postgres probes disappear or skip."""
++
++from pathlib import Path
++import sys
++import xml.etree.ElementTree as ET
++
++required = {
++    "test_owner_can_read_and_update_own_session",
++    "test_attacker_cannot_read_victim_memories",
++}
++cases = ET.parse(Path(sys.argv[1])).findall(".//testcase")
++if not required.issubset({case.get("name") for case in cases}):
++    sys.exit("Missing session or memory probe")
++if any(
++    case.find(tag) is not None
++    for case in cases
++    for tag in ("failure", "error", "skipped")
++):
++    sys.exit("Postgres probes failed or skipped")
+diff --git a/deploy/deploy-application.sh b/deploy/deploy-application.sh
+index 7de7cba..9801587 100755
+--- a/deploy/deploy-application.sh
++++ b/deploy/deploy-application.sh
+@@ -1,4 +1,5 @@
+ #!/bin/bash
++set -eo pipefail
+ 
+ # Echo how the script was called
+ echo "Called: $0 $*"
+@@ -41,7 +42,10 @@ fi
+ 
+ # Deploy with Helm using values files
+ echo "Deploying $SERVICE_NAME to Kubernetes with Helm..."
+-helm upgrade --install $SERVICE_NAME ./k8s/helm/charts/agentic-service \
+-  -f k8s/helm/values/applications/${SERVICE_NAME}-values.yaml
++if [[ -n "${RELEASE_DIGEST:-}" ]]; then
++    exec ./deploy/upgrade-reviewed.sh "$SERVICE_NAME" "$RELEASE_DIGEST"
++fi
++helm upgrade --install "$SERVICE_NAME" ./k8s/helm/charts/agentic-service \
++  -f "k8s/helm/values/applications/${SERVICE_NAME}-values.yaml"
+ 
+ echo "Deployment complete!"
+diff --git a/deploy/migrate-reviewed.py b/deploy/migrate-reviewed.py
+new file mode 100644
+index 0000000..d036628
+--- /dev/null
++++ b/deploy/migrate-reviewed.py
+@@ -0,0 +1,70 @@
++"""Run a reviewed expand migration on the configured database in one transaction."""
++
++import sys
++from alembic import command
++from alembic.config import Config
++from alembic.runtime.migration import MigrationContext
++from alembic.script import ScriptDirectory
++from sqlalchemy import text
++from src.agentic_platform.core.db.postgres import write_postgres_db
++
++
++def column_contract(connection):
++    rows = connection.execute(
++        text("""
++        SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod),
++               a.attnotnull, a.atthasdef OR a.attidentity <> '' OR a.attgenerated <> ''
++        FROM pg_attribute a
++        JOIN pg_class c ON c.oid = a.attrelid
++        JOIN pg_namespace n ON n.oid = c.relnamespace
++        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
++          AND a.attnum > 0 AND NOT a.attisdropped
++    """)
++    )
++    return {
++        (table, name): (kind, required, default)
++        for table, name, kind, required, default in rows
++    }
++
++
++def verify_expansion(before, after):
++    for key, (kind, required, default) in before.items():
++        if key not in after:
++            sys.exit(f"Expand-only release removed {key}")
++        new_kind, new_required, new_default = after[key]
++        if (
++            kind != new_kind
++            or (new_required and not required)
++            or (default and not new_default)
++        ):
++            sys.exit(f"Expand-only release changed the write contract for {key}")
++    existing_tables = {table for table, name in before}
++    for key in after.keys() - before.keys():
++        _, required, default = after[key]
++        if key[0] in existing_tables and required and not default:
++            sys.exit(f"New required column without a default: {key}")
++
++
++baseline, approved_head = sys.argv[1:]
++config = Config("alembic.ini")
++scripts = ScriptDirectory.from_config(config)
++if scripts.get_heads() != [approved_head]:
++    sys.exit("Candidate must have the single approved migration head")
++# Reject unrelated or reversed history before opening the deployment transaction.
++list(scripts.iterate_revisions(approved_head, baseline))
++with write_postgres_db.begin() as connection:
++    connection.execute(text("SET LOCAL lock_timeout = '5s'"))
++    connection.execute(text("SET LOCAL statement_timeout = '60s'"))
++    if not connection.scalar(
++        text("SELECT pg_try_advisory_xact_lock(hashtext('agentic-platform-alembic'))")
++    ):
++        sys.exit("Another schema release is in progress")
++    current = MigrationContext.configure(connection)
++    if current.get_current_heads() != (baseline,):
++        sys.exit("Live revision differs from approved baseline")
++    before = column_contract(connection)
++    config.attributes["connection"] = connection
++    command.upgrade(config, approved_head)
++    verify_expansion(before, column_contract(connection))
++    if current.get_current_heads() != (approved_head,):
++        sys.exit("Migration failed to reach the approved head")
+diff --git a/deploy/rehearse-migration.sh b/deploy/rehearse-migration.sh
+new file mode 100755
+index 0000000..4b83633
+--- /dev/null
++++ b/deploy/rehearse-migration.sh
+@@ -0,0 +1,28 @@
++#!/usr/bin/env bash
++# Run ONLY against a fresh disposable database. The old and new checkouts have independent venvs.
++set -euo pipefail
++previous=$(cd "${1:?previous checkout}" && pwd)
++candidate=$(cd "${2:?candidate checkout}" && pwd)
++: "${DEPLOYED_REVISION:?}" "${PG_DATABASE:?}" "${PG_USER:?}" "${PG_PASSWORD:?}"
++test "$PG_DATABASE" = rehearsal
++test "${ENVIRONMENT:-}" = local
++test "$PG_CONNECTION_URL" = "localhost:${PGPORT:-5432}"
++export PGPASSWORD="$PG_PASSWORD"
++db=(psql -X -v ON_ERROR_STOP=1 -h localhost -U "$PG_USER" -d rehearsal)
++test "$("${db[@]}" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 0
++(cd "$previous" && uv run --frozen alembic upgrade "$DEPLOYED_REVISION")
++"${db[@]}" -c "INSERT INTO platform_user (user_id, organization_id) VALUES ('release-probe', 'synthetic')"
++test "$("${db[@]}" -Atc 'SELECT version_num FROM alembic_version')" = "$DEPLOYED_REVISION"
++(
++    cd "$candidate"
++    head=$(uv run --frozen python -c 'from alembic.config import Config; from alembic.script import ScriptDirectory; head, = ScriptDirectory.from_config(Config("alembic.ini")).get_heads(); print(head)')
++    PYTHONPATH="$PWD" uv run --frozen python deploy/migrate-reviewed.py "$DEPLOYED_REVISION" "$head"
++)
++test "$("${db[@]}" -Atc "SELECT organization_id FROM platform_user WHERE user_id='release-probe'")" = synthetic
++reports=$(mktemp -d)
++trap 'rm -f "$reports"/probe.xml; rmdir "$reports"' EXIT
++for tree in "$previous" "$candidate"; do
++    (cd "$tree" && uv run --frozen pytest --confcutdir=tests/integ \
++        tests/integ/gateways/memory_gateway/test_memory_gateway_pg_scoping.py --junitxml="$reports/probe.xml")
++    python3 "$candidate/deploy/check-db-report.py" "$reports/probe.xml"
++done
+diff --git a/deploy/release-environment.sh b/deploy/release-environment.sh
+new file mode 100755
+index 0000000..138a87b
+--- /dev/null
++++ b/deploy/release-environment.sh
+@@ -0,0 +1,49 @@
++#!/usr/bin/env bash
++# Intended for an isolated runner with private connectivity to the target EKS cluster and database.
++set -euo pipefail
++: "${ENVIRONMENT:?}" "${EXPECTED_ACCOUNT:?}" "${AWS_REGION:?}" "${EKS_CLUSTER:?}" "${RELEASE_NAMESPACE:?}"
++: "${RELEASE_REPOSITORY:?}" "${RELEASE_DIGEST:?}" "${DEPLOYED_REVISION:?}" "${APPROVED_HEAD:?}" "${PG_DATABASE:?}" "${PG_USER:?}"
++: "${PG_WRITER_ENDPOINT:?}" "${PG_READER_ENDPOINT:?}" "${SMOKE_URL:?}" "${SMOKE_TOKEN:?}" "${MEMORY_URL:?}"
++case "$ENVIRONMENT" in prod|staging) ;; *) exit 1 ;; esac
++test "$(aws sts get-caller-identity --query Account --output text)" = "$EXPECTED_ACCOUNT"
++cluster_id=$(aws eks describe-cluster --name "$EKS_CLUSTER" --region "$AWS_REGION" --query cluster.arn --output text)
++test "$cluster_id" = "arn:aws:eks:$AWS_REGION:$EXPECTED_ACCOUNT:cluster/$EKS_CLUSTER"
++if [[ "$ENVIRONMENT" == prod ]]; then
++    test "${STAGING_CLUSTER_ID:?}" != "$cluster_id"
++    test "${STAGING_DB_WRITER:?}" != "$PG_WRITER_ENDPOINT"
++fi
++export RELEASE_CONTEXT="release-$ENVIRONMENT"
++export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
++aws eks update-kubeconfig --name "$EKS_CLUSTER" --region "$AWS_REGION" --alias "$RELEASE_CONTEXT"
++config=$(kubectl -n "$RELEASE_NAMESPACE" get configmap agentic-platform-config -o json)
++jq -e --arg db "$PG_WRITER_ENDPOINT" --arg region "$AWS_REGION" --arg account "$EXPECTED_ACCOUNT" \
++  '.data | .PG_WRITER_ENDPOINT == $db and .AWS_DEFAULT_REGION == $region and .AWS_ACCOUNT_ID == $account
++   and (.AGENT_ROLE_ARN | length > 0) and (.AGENT_LITELLM_SECRET_ARN | length > 0)' <<<"$config" >/dev/null
++export RELEASE_VALUES="k8s/helm/values/releases/$ENVIRONMENT.yaml"
++test -f "$RELEASE_VALUES"
++export PG_READ_ONLY_USER="$PG_USER"
++export PYTHONPATH="$PWD"
++export PATH="$PWD/.venv/bin:$PATH"
++# Validate the previous workload before changing the schema.
++previous=$(helm status agentic-chat -n "$RELEASE_NAMESPACE" -o json | jq -er 'select(.info.status == "deployed") | .version')
++# Tie the running app to the old checkout exercised by the database rehearsal.
++registry=${RELEASE_REPOSITORY%%.*}
++repo_name=${RELEASE_REPOSITORY#*/}
++region_part=${RELEASE_REPOSITORY#*.dkr.ecr.}
++registry_region=${region_part%%.*}
++old_digest=$(aws ecr describe-images --registry-id "$registry" --region "$registry_region" \
++    --repository-name "$repo_name" --image-ids "imageTag=${DEPLOYED_SHA:?}" --query 'imageDetails[0].imageDigest' --output text)
++installed=$(helm get manifest agentic-chat -n "$RELEASE_NAMESPACE" | python deploy/verify-image.py agentic-chat "$old_digest")
++grep -Fx -- "$RELEASE_REPOSITORY@$old_digest" <<<"$installed" >/dev/null
++deploy/smoke-agent.sh
++python deploy/migrate-reviewed.py "$DEPLOYED_REVISION" "$APPROVED_HEAD"
++deploy/upgrade-reviewed.sh agentic-chat "$RELEASE_DIGEST"
++if [[ "$ENVIRONMENT" == staging ]]; then
++    helm rollback agentic-chat "$previous" -n "$RELEASE_NAMESPACE" --wait --timeout 10m
++    deploy/smoke-agent.sh
++    deploy/upgrade-reviewed.sh agentic-chat "$RELEASE_DIGEST"
++fi
++{
++    echo "cluster=$cluster_id"
++    echo "database=$PG_WRITER_ENDPOINT"
++} >> "$GITHUB_OUTPUT"
+diff --git a/deploy/smoke-agent.sh b/deploy/smoke-agent.sh
+new file mode 100755
+index 0000000..bf3c1dd
+--- /dev/null
++++ b/deploy/smoke-agent.sh
+@@ -0,0 +1,26 @@
++#!/usr/bin/env bash
++set -euo pipefail
++: "${SMOKE_URL:?}" "${SMOKE_TOKEN:?}"
++session=$(python3 -c 'import uuid; print(uuid.uuid4())')
++payload=$(jq -nc --arg id "$session" '{session_id:$id,message:{role:"user",content:[{type:"text",text:("Reply with exactly "+$id)}]}}')
++http_code=$(curl --proto '=https' --max-time 20 --silent --show-error --output /dev/null \
++    --write-out '%{http_code}' -H 'Content-Type: application/json' --data "$payload" "$SMOKE_URL")
++case "$http_code" in
++    401|403) ;;
++    *) echo "Expected authentication rejection, got HTTP $http_code" >&2; exit 1 ;;
++esac
++curl --proto '=https' --max-time 60 --silent --show-error --fail \
++    -H "Authorization: Bearer $SMOKE_TOKEN" -H 'Content-Type: application/json' \
++    --data "$payload" "$SMOKE_URL" |
++    jq -e --arg id "$session" '.session_id == $id and .message.role == "assistant" and any(.message.content[]; .type == "text" and .text == $id)' >/dev/null
++if [[ -n "${MEMORY_URL:-}" ]]; then
++    memory_request=$(jq -nc --arg id "$session" '{session_context:{session_id:$id,messages:[],system_prompt:$id}}')
++    post() {
++        curl --proto '=https' --max-time 30 --silent --show-error --fail \
++            -H "Authorization: Bearer $SMOKE_TOKEN" -H 'Content-Type: application/json' \
++            --data "$2" "${MEMORY_URL%/}/$1"
++    }
++    post upsert-session-context "$memory_request" | jq -e --arg id "$session" '.session_context.session_id == $id' >/dev/null
++    post get-session-context "$(jq -nc --arg id "$session" '{session_id:$id}')" |
++        jq -e --arg id "$session" 'any(.results[]; .session_id == $id and .system_prompt == $id)' >/dev/null
++fi
+diff --git a/deploy/upgrade-reviewed.sh b/deploy/upgrade-reviewed.sh
+new file mode 100755
+index 0000000..4e39fb7
+--- /dev/null
++++ b/deploy/upgrade-reviewed.sh
+@@ -0,0 +1,48 @@
++#!/usr/bin/env bash
++# Upgrade an existing release. Caller serializes releases and verifies migration evidence.
++set -euo pipefail
++release=${1:?release required}
++digest=${2:?digest required}
++: "${RELEASE_NAMESPACE:?}" "${RELEASE_CONTEXT:?}" "${RELEASE_VALUES:?}" "${SMOKE_URL:?}" "${SMOKE_TOKEN:?}"
++if ! [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
++    echo "Invalid release digest" >&2
++    exit 1
++fi
++repository_args=()
++if [[ -n "${RELEASE_REPOSITORY:-}" ]]; then
++    if ! [[ "$RELEASE_REPOSITORY" =~ ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9-]+$ ]]; then
++        echo "Invalid ECR repository" >&2
++        exit 1
++    fi
++    repository_args=(--set-string "image.releaseRepository=$RELEASE_REPOSITORY")
++fi
++target=(--namespace "$RELEASE_NAMESPACE" --kube-context "$RELEASE_CONTEXT")
++status=$(helm status "$release" "${target[@]}" -o json)
++revision=$(jq -er 'select(.info.status == "deployed") | .version | select(type == "number" and . >= 1)' <<<"$status")
++images() {
++    helm get manifest "$release" "${target[@]}" "$@" |
++        python3 "$(dirname "$0")/verify-image.py" "$release"
++}
++previous_images=$(images --revision "$revision")
++smoke="$(dirname "$0")/smoke-agent.sh"
++"$smoke"
++case "$(helm version --short)" in
++    v3.*) recovery=--atomic ;;
++    v4.*) recovery=--rollback-on-failure ;;
++    *) echo "Unsupported Helm version" >&2; exit 1 ;;
++esac
++if ! helm upgrade "$release" k8s/helm/charts/agentic-service "${target[@]}" \
++    -f "k8s/helm/values/applications/$release-values.yaml" -f "$RELEASE_VALUES" \
++    --set-string namespace="$RELEASE_NAMESPACE" --set-string image.digest="$digest" \
++    ${repository_args[@]+"${repository_args[@]}"} "$recovery" --wait --timeout 10m; then
++    [[ "$(images)" == "$previous_images" ]]
++    "$smoke"
++    exit 1
++fi
++if ! helm get manifest "$release" "${target[@]}" |
++    python3 "$(dirname "$0")/verify-image.py" "$release" "$digest" || ! "$smoke"; then
++    helm rollback "$release" "$revision" "${target[@]}" --wait --timeout 10m
++    [[ "$(images)" == "$previous_images" ]]
++    "$smoke"
++    exit 1
++fi
+diff --git a/deploy/verify-image.py b/deploy/verify-image.py
+new file mode 100644
+index 0000000..4ffaf07
+--- /dev/null
++++ b/deploy/verify-image.py
+@@ -0,0 +1,30 @@
++"""Require immutable container images in the stored Helm rollback manifest."""
++
++import re
++import sys
++import yaml
++
++docs = yaml.safe_load_all(sys.stdin)
++deployments = [
++    doc
++    for doc in docs
++    if doc
++    and doc.get("kind") == "Deployment"
++    and doc["metadata"]["name"] == sys.argv[1]
++]
++if len(deployments) != 1:
++    sys.exit("Expected one matching Deployment in rollback manifest")
++pod = deployments[0]["spec"]["template"]["spec"]
++images = [item["image"] for item in pod["containers"] + pod.get("initContainers", [])]
++if not images or not all(
++    re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image) for image in images
++):
++    sys.exit("Rollback requires digest-pinned images")
++
++if len(sys.argv) == 3:
++    main = [c["image"] for c in pod["containers"] if c.get("name") == "agentic-service"]
++    if len(main) != 1 or main[0].split("@")[-1] != sys.argv[2]:
++        sys.exit("Rendered agent container differs from reviewed digest")
++
++for image in sorted(images):
++    print(image)
+diff --git a/k8s/helm/charts/agentic-service/templates/_helpers.tpl b/k8s/helm/charts/agentic-service/templates/_helpers.tpl
+index 380409a..858af3a 100644
+--- a/k8s/helm/charts/agentic-service/templates/_helpers.tpl
++++ b/k8s/helm/charts/agentic-service/templates/_helpers.tpl
+@@ -7,12 +7,18 @@
+ {{- end }}
+ 
+ {{- define "app.image" -}}
+-{{- $config := (lookup "v1" "ConfigMap" .Values.namespace "agentic-platform-config").data -}}
+-{{- printf "%s.dkr.ecr.%s.amazonaws.com/%s:%s" $config.AWS_ACCOUNT_ID $config.AWS_DEFAULT_REGION .Values.image.repository .Values.image.tag -}}
++{{- $config := ((lookup "v1" "ConfigMap" .Release.Namespace "agentic-platform-config").data | default dict) -}}
++{{- $repo := printf "%s.dkr.ecr.%s.amazonaws.com/%s" (required "missing AWS account" (default .Values.aws.account $config.AWS_ACCOUNT_ID)) (required "missing AWS region" (default .Values.aws.region $config.AWS_DEFAULT_REGION)) .Values.image.repository -}}
++{{- if .Values.image.digest -}}
++{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .Values.image.digest) -}}{{ fail "invalid image digest" }}{{- end -}}
++{{- printf "%s@%s" (default $repo .Values.image.releaseRepository) .Values.image.digest -}}
++{{- else -}}
++{{- printf "%s:%s" $repo .Values.image.tag -}}
++{{- end -}}
+ {{- end }}
+ 
+ {{- define "app.irsaRoleArn" -}}
+ {{- if .Values.serviceAccount.irsaConfigKey -}}
+-{{- index (lookup "v1" "ConfigMap" .Values.namespace "agentic-platform-config").data .Values.serviceAccount.irsaConfigKey -}}
++{{- index ((lookup "v1" "ConfigMap" .Release.Namespace "agentic-platform-config").data | default dict) .Values.serviceAccount.irsaConfigKey -}}
+ {{- end -}}
+-{{- end }}
+\ No newline at end of file
++{{- end }}
+diff --git a/k8s/helm/charts/agentic-service/templates/externalsecrets.yaml b/k8s/helm/charts/agentic-service/templates/externalsecrets.yaml
+index 858129b..1fde3fe 100644
+--- a/k8s/helm/charts/agentic-service/templates/externalsecrets.yaml
++++ b/k8s/helm/charts/agentic-service/templates/externalsecrets.yaml
+@@ -1,4 +1,4 @@
+-{{- $configMap := (lookup "v1" "ConfigMap" .Values.namespace "agentic-platform-config") -}}
++{{- $configMap := (lookup "v1" "ConfigMap" .Release.Namespace "agentic-platform-config") -}}
+ {{- if $configMap -}}
+ apiVersion: external-secrets.io/v1beta1
+ kind: ExternalSecret
+diff --git a/k8s/helm/charts/agentic-service/templates/secretstore.yaml b/k8s/helm/charts/agentic-service/templates/secretstore.yaml
+index 60b03c9..637fa67 100644
+--- a/k8s/helm/charts/agentic-service/templates/secretstore.yaml
++++ b/k8s/helm/charts/agentic-service/templates/secretstore.yaml
+@@ -7,7 +7,7 @@ spec:
+   provider:
+     aws:
+       service: SecretsManager
+-      region: {{ (lookup "v1" "ConfigMap" .Values.namespace "agentic-platform-config").data.AWS_DEFAULT_REGION }}
++      region: {{ default .Values.aws.region ((lookup "v1" "ConfigMap" .Release.Namespace "agentic-platform-config").data | default dict).AWS_DEFAULT_REGION }}
+       auth:
+         jwt:
+           serviceAccountRef:
+diff --git a/k8s/helm/values/releases/prod.yaml b/k8s/helm/values/releases/prod.yaml
+new file mode 100644
+index 0000000..aa2a05a
+--- /dev/null
++++ b/k8s/helm/values/releases/prod.yaml
+@@ -0,0 +1,5 @@
++# Each cluster hosts its own gateway services in the release namespace.
++configDefaults:
++  LITELLM_API_ENDPOINT: "http://litellm:80"
++  RETRIEVAL_GATEWAY_ENDPOINT: "http://retrieval-gateway:80/api/retrieval-gateway"
++  MEMORY_GATEWAY_ENDPOINT: "http://memory-gateway:80/api/memory-gateway"
+diff --git a/k8s/helm/values/releases/staging.yaml b/k8s/helm/values/releases/staging.yaml
+new file mode 100644
+index 0000000..aa2a05a
+--- /dev/null
++++ b/k8s/helm/values/releases/staging.yaml
+@@ -0,0 +1,5 @@
++# Each cluster hosts its own gateway services in the release namespace.
++configDefaults:
++  LITELLM_API_ENDPOINT: "http://litellm:80"
++  RETRIEVAL_GATEWAY_ENDPOINT: "http://retrieval-gateway:80/api/retrieval-gateway"
++  MEMORY_GATEWAY_ENDPOINT: "http://memory-gateway:80/api/memory-gateway"
